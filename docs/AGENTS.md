@@ -11,3 +11,8 @@
 ## 本机配置
 
 - `config/*/settings.local.toml` 仅保存本机个人覆盖项，可能包含个人署名；保持 Git 忽略，不纳入提交或发布。可共享的默认值和结构分别维护在对应的 `settings.toml` 与 `settings.example.toml`。
+
+## 运行目录链接
+
+- 通过 `scripts/prepare_runtime.py` 创建项目内相对目录符号链接；项目迁移遗留的旧 Junction 先验证目标，再按文件管理规范归档，不跟随链接移动模型或日志。
+- 固定上游的 `/resource/bin/` 忽略规则只匹配目录，不匹配符号链接；将生成的 `/resource/bin` 精确加入该上游仓库的本地 `.git/info/exclude`，再核对其工作树干净，不修改固定上游 `.gitignore` 或源码。

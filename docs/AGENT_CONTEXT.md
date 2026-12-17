@@ -8,7 +8,7 @@
 - `scripts/headless_batch.py`：批量枚举、处理、进度、校验与报告编排。
 - `config/batch/settings.toml`、`config/gui/settings.toml`、`config/shared/settings.toml`：三层规范配置；模式层字段成对，未改写项只放 shared。
 - `local_patch/videocaptioner_project_config.py`：配置合并、校验、路径解析及 GUI QConfig 临时 JSON 生成。
-- `scripts/prepare_runtime.py`：校验资源并维护上游 `AppData/{models,cache,logs}` 与 `resource/bin` Junction。
+- `scripts/prepare_runtime.py`：校验资源并维护上游 `AppData/{models,cache,logs}` 与 `resource/bin` 相对目录符号链接。
 - `runtime/VideoCaptioner/`：大型运行资源及其锁定清单/重建脚本；真实 bin/models 不纳入 Git。
 - `secrets/deepseek-api-key.txt`：GUI 与批处理共用的真实 DeepSeek Key；工作区为明文，Git index/commit 必须是 `git-crypt` 密文。
 - `reference/upstream/VideoCaptioner/`：固定的上游源码及共用模型/运行资源。
@@ -20,6 +20,7 @@
 - 视频候选扩展名统一在 `config/shared/settings.toml` 的 `input.video_extensions` 中维护；各模式不复制默认列表。批处理普通格式按后缀匹配，歧义后缀（DAT/MOD 及 PotPlayer 视频组中与音频、播放列表、光盘索引共用的类型）先确认文件内真实视频流，排除封面与引用文件，探测禁用网络协议。完整 PotPlayer 来源快照为 `data/video-formats/potplayer-20261118.json`，评测必须覆盖其完整集合，不以手挑子集代替。`--scan-only` 经过实际 BAT 入口，仅扫描计数，不准备模型、读取密钥、调用 GPU/ASR/API 或写入素材。
 
 - GUI 与批处理都读取 shared，再读取自己的模式覆盖层；模式层不得跨读，真实密钥继续独立读取。
+- 批处理按配置中的项目相对位置加载完整固定上游，不依赖 editable 安装中的旧绝对路径。导入上游模块前先准备运行目录。兼容目录使用相对于链接父目录的目录符号链接，整个项目同结构移动后仍可用；旧 Junction 或其他非预期对象需先归档，准备器不覆盖。Windows 创建符号链接需要开发者模式或管理员权限。
 - GUI 仅在创建 DeepSeek 任务或测试 DeepSeek 连接时读取共享 Key，不把它写回 `settings.json`。
 - 批处理复用上游 `TranscriptThread` 和 `SubtitleThread`，但自行编排唯一一轮端到端滑动流水线。`max_in_flight` 表示最大同时在途视频数，默认 5；不切成固定视频组或设置组间屏障。调度线程同步执行唯一的转录工位，避免无意义的“提交后立即等待”单线程池；视频转录完成并通过原始 SRT 校验后立即把源字幕清理、翻译、终检和发布交给最多 4 路的下游执行器，同时开始下一视频转录，允许 1 个转录视频与 4 个下游视频重叠。单个视频只有全部阶段成功后才原子发布 SRT；失败不暂停、不重新转录或进入视频级重试轮，统一进入最终报告。
 - 对外发布 SRT 前使用 `validate_complete_srt` 严格校验全部字幕块、连续序号、非空正文及翻译前后句数；失败属于 `invalid_or_blank_srt`。
@@ -54,7 +55,7 @@
 | 并发请求/响应日志配对 | `videocaptioner_request_logger_fix.py` | 上游全局队列和任务上下文无法支持多视频并发，保留 HTTP 请求对象关联与线程隔离上下文 |
 | 视频级请求、空响应、缓存和纯标点修复 | `videocaptioner_translation_resilience_fix.py` | 成为批处理翻译策略和完整性校验的唯一适配点；不改上游源码 |
 | VAD 关闭后的损坏 cue 与连续重复清理 | `videocaptioner_asr_cleanup.py` | 独立纯函数后处理，只由批处理编排调用；删除含 `U+FFFD` 或反向时间轴的 cue，连续相同组保留第一条，不改转录线程或上游源码 |
-| 运行资源目录分流 | `scripts/prepare_runtime.py` | 只维护 Junction，不改上游路径常量或源码 |
+| 运行资源目录分流 | `scripts/prepare_runtime.py` | 只维护相对目录符号链接，不改上游路径常量或源码 |
 
 - 已知限制：坏段静音后，Faster Whisper 仍可能在静音区生成字幕。一次完整重跑中，仍有 cue 完全落在静音区；现有发布校验保证结构和句数，不证明这些 cue 的内容来自源语音。
 
@@ -82,4 +83,5 @@
 | 真实来源 + 预测文件：PotPlayer 完整格式复核 | DLL 视频扩展名组 52 项及语言资源关联 34 项（合并 58 项）；8 个新增后缀视频内容样例与 9 个音频/封面/引用/索引样例 | 全集合核对；歧义后缀检查内容，不跟随引用，不因封面误判视频 | 58 项全部在候选集合内；8 个视频内容样例计入，9 个非视频样例排除 | `data/video-formats/potplayer-20261118.json`、`tests/test_video_formats.py`；实际 BAT 记录见同一任务 Plan |
 | 预测：格式入口一致性 | 扩展列表、已加载枚举引用、重复安装、播放器拖入 | 统一枚举与校验器；保持路径大小写；延迟适配播放器，不提前引入 VLC | 格式集合一致，补丁幂等，字幕拖入行为保留 | `tests/test_video_formats.py`；原生 GUI 点击和逐格式解码需另验 |
 | 预测：无 DeepSeek Key 的已有 SRT | 视频旁已有合法同名 SRT，未传 `--overwrite` | 严格检查已有 SRT 并仅处理片头署名，不启动转录或翻译 | 最终 SRT 有效且没有重复署名 | `tests/test_headless_batch.py`；真实入口按需补验 |
+| 真实：换目录后输入路径闪退；预测：再次移动及异常输入 | 本机旧 editable 路径及 4 个失效 Junction；带引号和 CMD 元字符的目录；错误输入 | 从当前项目加载源码，使用相对资源链接；取消不进入转录或翻译；错误信息可见 | BAT 正常扫描并返回菜单；已有字幕流程完成；相对链接随测试目录移动后可用 | `tests/test_headless_batch.py`、`tests/test_prepare_runtime.py`；实际 BAT 与相对路径移动小样本验证通过 |
 | 预测：翻译响应缺键或空译文 | 首次 DeepSeek 响应不完整 | 只执行规定的一次完整上下文修复，并严格校验修复响应 | 合格时发布完整双语 SRT；仍不合格时记录失败且不发布 | `tests/test_translation_resilience_fix.py`；真实 API 情形需另验 |

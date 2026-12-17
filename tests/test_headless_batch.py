@@ -7,6 +7,7 @@ import io
 import json
 import logging
 import os
+import subprocess
 import sys
 import tempfile
 import threading
@@ -400,6 +401,65 @@ class HeadlessBatchTests(unittest.TestCase):
         content = BATCH_PATH.read_bytes()
         self.assertNotIn(b"\xef\xbb\xbf", content[:3])
         self.assertNotIn(b"\n", content.replace(b"\r\n", b""))
+
+    @unittest.skipUnless(os.name == "nt", "需要实际 Windows BAT 入口")
+    def test_batch_entry_accepts_quoted_path_and_returns_to_menu_after_cancel(self) -> None:
+        # 预测输入：只扫描后取消，文件名含 CMD 元字符，不启动转录或 API。
+        with tempfile.TemporaryDirectory() as temp_name:
+            root = Path(temp_name) / "中文 100% & (sample)!"
+            root.mkdir()
+            (root / "sample.M2T").write_bytes(b"")
+            result = subprocess.run(
+                ["cmd.exe", "/d", "/c", str(BATCH_PATH)],
+                input=f'"{root}"\n0\n\n0\n',
+                cwd=temp_name,
+                env=dict(os.environ, PYTHONIOENCODING="utf-8"),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                timeout=30,
+            )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("找到 1 个视频", result.stdout)
+        self.assertIn("已取消，本路径未开始处理。", result.stdout)
+        self.assertIn("[0] 退出", result.stdout)
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertNotIn("错误：", result.stderr)
+
+    @unittest.skipUnless(os.name == "nt", "需要实际 Windows BAT 入口")
+    def test_batch_entry_keeps_error_visible_and_preserves_exit_code(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_name:
+            result = subprocess.run(
+                [
+                    "cmd.exe", "/d", "/c", str(BATCH_PATH),
+                    str(Path(temp_name) / "missing"), "--scan-only",
+                ],
+                input="\n",
+                env=dict(os.environ, PYTHONIOENCODING="utf-8"),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                timeout=30,
+            )
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("路径不存在", result.stderr)
+        self.assertIn("Batch stopped. Exit code: 2", result.stdout)
+        self.assertIn("Press any key to close this window.", result.stdout)
+
+    def test_missing_runtime_dependency_returns_to_menu(self) -> None:
+        output = io.StringIO()
+        error = io.StringIO()
+        with mock.patch.object(
+            batch, "_prepare_shared_runtime", side_effect=ModuleNotFoundError("missing dependency")
+        ), mock.patch(
+            "builtins.input", side_effect=["videos", "", "0"]
+        ), mock.patch.object(batch.sys, "stdout", output), mock.patch.object(
+            batch.sys, "stderr", error
+        ):
+            self.assertEqual(batch._interactive_main(overwrite=False), 0)
+        self.assertIn("无法加载运行依赖", error.getvalue())
+        self.assertIn("missing dependency", error.getvalue())
+        self.assertIn("[0] 退出", output.getvalue())
 
     def test_interactive_menu_can_process_multiple_paths(self) -> None:
         responses = iter([r"D:\first", "", "1", r"D:\second", "", "0"])

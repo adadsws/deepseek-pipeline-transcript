@@ -1,10 +1,9 @@
-"""校验项目运行资源，并为固定上游目录准备兼容 Junction。"""
+"""校验项目运行资源，并为固定上游准备可随项目移动的相对目录链接。"""
 
 from __future__ import annotations
 
 import argparse
 import os
-import subprocess
 import sys
 from pathlib import Path
 
@@ -32,32 +31,35 @@ def _resolved_link_target(path: Path) -> Path | None:
         return None
 
 
-def _ensure_junction(path: Path, target: Path) -> None:
-    """只创建缺失 Junction；任何已有非预期对象都拒绝覆盖。"""
+def _ensure_directory_link(path: Path, target: Path) -> None:
+    """只创建相对目录符号链接；已有的其他对象不覆盖。"""
     target.mkdir(parents=True, exist_ok=True)
     is_link = path.is_symlink() or getattr(path, "is_junction", lambda: False)()
     if path.exists() or is_link:
         resolved = _resolved_link_target(path)
-        if resolved == target.resolve(strict=False):
+        if (
+            path.is_symlink()
+            and not Path(os.readlink(path)).is_absolute()
+            and resolved == target.resolve(strict=False)
+        ):
             return
-        raise ProjectConfigError(f"兼容路径已存在且目标不符: {path} -> {resolved}")
+        raise ProjectConfigError(
+            f"兼容路径已存在且不是预期的相对目录符号链接: {path} -> {resolved}；"
+            "请先归档旧链接或目录，再重新运行运行目录准备脚本"
+        )
     path.parent.mkdir(parents=True, exist_ok=True)
-    completed = subprocess.run(
-        ["cmd", "/d", "/c", "mklink", "/J", str(path), str(target)],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        check=False,
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-    )
-    if completed.returncode != 0:
-        detail = completed.stderr.strip() or completed.stdout.strip()
-        raise ProjectConfigError(f"无法创建 Junction {path} -> {target}: {detail}")
+    relative_target = os.path.relpath(target, path.parent)
+    try:
+        path.symlink_to(relative_target, target_is_directory=True)
+    except OSError as exc:
+        raise ProjectConfigError(
+            f"无法创建相对目录符号链接 {path} -> {relative_target}: {exc}；"
+            "Windows 请启用开发者模式或以管理员权限运行准备脚本"
+        ) from exc
 
 
 def ensure_runtime_layout(mode: str = "batch", *, require_resources: bool = True) -> dict[str, Path]:
-    """准备缓存/日志目录与上游兼容链接，并可验证大型资源。"""
+    """准备缓存/日志目录与上游相对链接，并可验证大型资源。"""
     settings = load_mode_settings(mode)
     paths = {
         name: resolve_project_path(get_value(settings, f"paths.{name}"))
@@ -88,10 +90,10 @@ def ensure_runtime_layout(mode: str = "batch", *, require_resources: bool = True
     else:
         app_data.mkdir(parents=True)
 
-    _ensure_junction(app_data / "models", paths["models"])
-    _ensure_junction(app_data / "cache", paths["cache"])
-    _ensure_junction(app_data / "logs", paths["logs"])
-    _ensure_junction(upstream / "resource" / "bin", paths["faster_whisper_bin"])
+    _ensure_directory_link(app_data / "models", paths["models"])
+    _ensure_directory_link(app_data / "cache", paths["cache"])
+    _ensure_directory_link(app_data / "logs", paths["logs"])
+    _ensure_directory_link(upstream / "resource" / "bin", paths["faster_whisper_bin"])
 
     if require_resources:
         executable = paths["faster_whisper_bin"] / "Faster-Whisper-XXL" / "faster-whisper-xxl.exe"

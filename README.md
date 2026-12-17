@@ -32,6 +32,8 @@ py -3.12 -m venv .venv
 
 文件夹会自动递归扫描。处理成功后，每个视频旁会出现同名 `.srt` 字幕。
 
+输入无效路径时会显示原因并返回菜单；启动异常时窗口会保留错误信息。运行资源使用相对目录符号链接，整个项目保持目录结构移动时仍可使用。Windows 首次创建链接需要启用开发者模式或使用管理员权限。
+
 视频扩展名不区分大小写，覆盖 MP4、MTS、M2TS、M2T、MOV、MXF、3GP、OGV 等格式；完整候选列表位于 `config/shared/settings.toml` 的 `input.video_extensions`。DAT、MOD、M4B、M4P、RAM、RPM、IFO、ASX、WMX、WVX 有多种用途，扫描时仅接受文件内的真实视频流，排除纯音频及封面、播放列表和 DVD 索引，不跟随网络链接。能否解码及转录取决于实际文件与 FFmpeg。
 
 只查看扫描数量、不开始处理时，在 PowerShell 运行：

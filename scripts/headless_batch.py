@@ -53,6 +53,9 @@ from videocaptioner_video_formats import is_video_file  # noqa: E402
 CONFIG_PATH = MODE_CONFIG_PATHS["batch"]
 EFFECTIVE_CONFIG = load_mode_settings("batch")
 SHARED_ROOT = resolve_project_path(get_value(EFFECTIVE_CONFIG, "paths.upstream_root"))
+# 固定源码跟随项目目录，避免移动项目后 editable 安装仍指向旧位置。
+if str(SHARED_ROOT) not in sys.path:
+    sys.path.insert(0, str(SHARED_ROOT))
 FASTER_WHISPER_BIN_ROOT = resolve_project_path(
     get_value(EFFECTIVE_CONFIG, "paths.faster_whisper_bin")
 )
@@ -1725,13 +1728,20 @@ def _run_batch(raw_path: str, overwrite: bool, confirm: bool = False) -> int:
 
     try:
         config = load_batch_config()
+        # 先准备相对资源链接，避免上游语言模块导入时访问失效的运行目录。
+        _prepare_shared_runtime()
         _validate_source_language(config.source_language)
         _target_language(config.target_language)
-        _prepare_shared_runtime()
         input_path = Path(raw_path).expanduser().resolve(strict=False)
         videos = discover_videos(input_path)
         if not videos:
             raise ConfigError(f"没有找到支持的视频: {input_path}")
+    except ImportError as exc:
+        print(
+            f"错误：无法加载运行依赖（{exc}）。请按 README 的首次安装步骤安装项目依赖。",
+            file=sys.stderr,
+        )
+        return 2
     except (ConfigError, FileNotFoundError, OSError) as exc:
         print(f"错误：{exc}", file=sys.stderr)
         return 2
