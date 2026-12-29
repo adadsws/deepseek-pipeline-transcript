@@ -36,6 +36,24 @@ def response(content: str | None, finish_reason: str = "stop") -> object:
 
 
 class TranslationResilienceFixTests(unittest.TestCase):
+    def test_repair_status_is_emitted_only_when_repair_really_starts(self) -> None:
+        messages = []
+        call = mock.Mock(side_effect=[response('{"1":""}'), response('{"1":"译文"}')])
+
+        def validate(actual, expected):
+            return bool(actual.get("1")), "Empty translation"
+
+        with resilience.capture_llm_usage(lambda _response: None, on_status=messages.append):
+            result = resilience.request_complete_video_translation(
+                call, validate, system_prompt="JSON", subtitle_dict={"1": "source"},
+                model="test", request_options={}, allow_repair=True,
+            )
+        self.assertEqual(result, {"1": "译文"})
+        self.assertEqual(call.call_count, 2)
+        self.assertEqual(messages, ["重新翻译中：译文不完整，完整上下文修复"])
+        resilience._notify_translation_status("outside context")
+        self.assertEqual(len(messages), 1)
+
     def test_batch_treats_numeric_sentence_cues_as_sentence_level(self) -> None:
         with mock.patch.object(resilience, "_batch_video_translation_active", return_value=True):
             self.assertFalse(resilience.batch_sentence_level_timestamp(lambda: True))

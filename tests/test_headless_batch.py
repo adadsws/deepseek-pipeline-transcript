@@ -25,14 +25,10 @@ assert SPEC and SPEC.loader
 batch = importlib.util.module_from_spec(SPEC)
 sys.modules[SPEC.name] = batch
 SPEC.loader.exec_module(batch)
-REAL_WAIT_FOR_GPU = batch._wait_for_gpu
 
 
 class HeadlessBatchTests(unittest.TestCase):
     def setUp(self) -> None:
-        self.gpu_wait_patcher = mock.patch.object(batch, "_wait_for_gpu")
-        self.gpu_wait = self.gpu_wait_patcher.start()
-        self.addCleanup(self.gpu_wait_patcher.stop)
         self.intro_patchers = [
             mock.patch.object(batch, "INTRO_SUBTITLE_ENABLED", True),
             mock.patch.object(
@@ -43,44 +39,6 @@ class HeadlessBatchTests(unittest.TestCase):
         for patcher in self.intro_patchers:
             patcher.start()
             self.addCleanup(patcher.stop)
-
-    def test_query_gpu_utilization_parses_nvidia_smi_output(self) -> None:
-        completed = SimpleNamespace(returncode=0, stdout="98\n", stderr="")
-        with mock.patch.object(batch.subprocess, "run", return_value=completed) as run:
-            self.assertEqual(batch._query_gpu_utilization(), 98)
-        self.assertIn("--query-gpu=utilization.gpu", run.call_args.args[0])
-
-    def test_gpu_wait_returns_immediately_when_initial_reading_is_not_busy(self) -> None:
-        progress = mock.Mock()
-        with mock.patch.object(batch, "_query_gpu_utilization", return_value=60), mock.patch.object(
-            batch.time, "sleep"
-        ) as sleep:
-            REAL_WAIT_FOR_GPU(progress)
-        sleep.assert_not_called()
-        progress.update.assert_not_called()
-
-    def test_gpu_wait_requires_two_low_readings_after_busy_period(self) -> None:
-        progress = mock.Mock()
-        with mock.patch.object(
-            batch, "_query_gpu_utilization", side_effect=[95, 60, 59]
-        ), mock.patch.object(batch.time, "sleep") as sleep:
-            REAL_WAIT_FOR_GPU(progress)
-        self.assertEqual(sleep.call_count, 2)
-        progress.update.assert_has_calls(
-            [
-                mock.call(0, "等待 GPU（95%）"),
-                mock.call(0, "确认 GPU 空闲（60%）"),
-                mock.call(0, "GPU 可用"),
-            ]
-        )
-
-    def test_gpu_wait_continues_when_query_becomes_unavailable(self) -> None:
-        progress = mock.Mock()
-        with mock.patch.object(
-            batch, "_query_gpu_utilization", side_effect=[95, None]
-        ), mock.patch.object(batch.time, "sleep") as sleep:
-            REAL_WAIT_FOR_GPU(progress)
-        sleep.assert_called_once_with(batch.GPU_POLL_INTERVAL_SECONDS)
 
     def test_batch_event_journal_flushes_each_event_as_jsonl(self) -> None:
         with tempfile.TemporaryDirectory() as temp_name, mock.patch.object(
@@ -134,7 +92,7 @@ class HeadlessBatchTests(unittest.TestCase):
         self.assertNotIn("#", text)
         self.assertEqual(text.count(" 50%"), 1)
         self.assertNotIn("| 当前：", text)
-        self.assertIn("当前转录", text)
+        self.assertIn("转录中", text)
         self.assertIn("very-long-video-file-name-for-test.mp4", text)
 
     def test_console_progress_replaces_current_stage_with_completion(self) -> None:
@@ -145,10 +103,10 @@ class HeadlessBatchTests(unittest.TestCase):
             progress = batch.ConsoleProgress(1)
             progress.begin(1, Path(r"V:\folder\video1.mp4"))
             progress.update(55, "转录：处理中")
-            progress.update(100, "完成（42 句）")
+            progress.update(100, "已完成：已生成字幕（42 条）")
         text = output.getvalue()
-        self.assertIn("当前转录", text)
-        self.assertIn("完成（42 句）", text)
+        self.assertIn("转录中", text)
+        self.assertIn("已生成42条", text)
         self.assertIn(r"V:\folder\video1.mp4", text)
 
     def test_console_progress_estimates_remaining_time(self) -> None:
@@ -157,7 +115,7 @@ class HeadlessBatchTests(unittest.TestCase):
         ):
             progress = batch.ConsoleProgress(10)
             first = progress.begin(1, Path("第一个视频.mp4"))
-            first.update(100, "完成（1 句）")
+            first.update(100, "已完成：已生成字幕（1 条）")
             first.finish_line()
             current = progress.begin(2, Path("测试视频.mp4"))
         output = io.StringIO()
@@ -177,7 +135,7 @@ class HeadlessBatchTests(unittest.TestCase):
             with mock.patch.object(batch.time, "monotonic", return_value=0):
                 progress = batch.ConsoleProgress(2, eta_videos={str(pending)})
                 skipped = progress.begin(1, existing)
-                skipped.update(100, "已有同名 SRT 已加入署名（95 句）")
+                skipped.update(100, "已完成：已处理现有字幕（95 条）｜已保留署名")
                 skipped.finish_line()
 
             with mock.patch.object(batch.time, "monotonic", return_value=100):
@@ -187,7 +145,7 @@ class HeadlessBatchTests(unittest.TestCase):
 
         self.assertIn("剩余 00:10", output.getvalue())
 
-    def test_existing_srt_status_is_never_abbreviated(self) -> None:
+    def test_existing_srt_status_leaves_room_for_video_path(self) -> None:
         output = io.StringIO()
         with mock.patch.object(batch.sys, "stdout", output), mock.patch.object(
             batch, "_enable_console_cursor_rewrite", return_value=True
@@ -198,10 +156,12 @@ class HeadlessBatchTests(unittest.TestCase):
         ):
             progress = batch.ConsoleProgress(1, eta_videos=set())
             current = progress.begin(1, Path(r"V:\very-long-folder\video.mp4"))
-            current.update(100, "已有同名 SRT 已加入署名（95 句）")
+            current.update(100, "已完成：已处理现有字幕（95 条）｜已保留署名")
 
         line = progress._states[1].rendered_lines[0]
-        self.assertIn("已有 SRT 已加入署名（95 句）", line)
+        self.assertTrue(line.split(" | ")[2].startswith("已处理"))
+        self.assertIn("署名保留", line)
+        self.assertIn("video.mp4", line)
         self.assertNotIn("... SRT", line)
 
     def test_noninteractive_progress_prints_only_final_snapshot(self) -> None:
@@ -213,14 +173,14 @@ class HeadlessBatchTests(unittest.TestCase):
             progress.begin(11, Path(r"V:\folder\video.mp4"))
             progress.update(11, "转录：处理中")
             progress.update(55, "翻译：处理中")
-            progress.update(100, "完成（42 句）")
+            progress.update(100, "已完成：已生成字幕（42 条）")
             progress.finish_line()
         text = output.getvalue()
         self.assertEqual(text.count("[ 11/405]"), 1)
-        self.assertIn("完成（42 句）", text)
+        self.assertIn("已完成：已生成字幕（42 条）", text)
         self.assertIn(r"V:\folder\video.mp4", text)
-        self.assertNotIn("当前转录", text)
-        self.assertNotIn("当前翻译", text)
+        self.assertNotIn("转录中", text)
+        self.assertNotIn("翻译中", text)
 
     def test_concurrent_progress_updates_stay_with_their_own_video(self) -> None:
         output = io.StringIO()
@@ -230,11 +190,11 @@ class HeadlessBatchTests(unittest.TestCase):
             progress = batch.ConsoleProgress(3)
             first = progress.begin(1, Path("first.mp4"))
             second = progress.begin(2, Path("second.mp4"))
-            first.update(100, "完成（10 句）")
+            first.update(100, "已完成：已生成字幕（10 条）")
             second.update(73, "翻译：处理中")
 
             self.assertEqual(progress._states[1].video, "first.mp4")
-            self.assertEqual(progress._states[1].message, "完成（10 句）")
+            self.assertEqual(progress._states[1].message, "已完成：已生成字幕（10 条）")
             self.assertEqual(progress._states[2].video, "second.mp4")
             self.assertEqual(progress._states[2].message, "翻译：处理中")
 
@@ -244,9 +204,9 @@ class HeadlessBatchTests(unittest.TestCase):
             self.assertIn(2, progress._states)
 
         text = output.getvalue()
-        self.assertIn("完成（10 句）", text)
+        self.assertIn("已生成10条", text)
         self.assertIn("first.mp4", text)
-        self.assertIn("当前翻译", text)
+        self.assertIn("翻译中", text)
         self.assertIn("second.mp4", text)
 
     def test_adding_or_updating_video_does_not_rewrite_other_progress_lines(self) -> None:
@@ -277,9 +237,9 @@ class HeadlessBatchTests(unittest.TestCase):
             first = progress.begin(1, Path("first.mp4"))
             second = progress.begin(2, Path("second.mp4"))
             third = progress.begin(3, Path("third.mp4"))
-            first.update(100, "完成（1 句）")
-            second.update(100, "完成（2 句）")
-            third.update(100, "完成（3 句）")
+            first.update(100, "已完成：已生成字幕（1 条）")
+            second.update(100, "已完成：已生成字幕（2 条）")
+            third.update(100, "已完成：已生成字幕（3 条）")
 
             second.finish_line()
             self.assertEqual(output.getvalue(), "")
@@ -389,13 +349,13 @@ class HeadlessBatchTests(unittest.TestCase):
         with mock.patch.object(batch.sys, "stdout", output):
             batch.print_summary([success, failed], (Path("report.json"), Path("report.csv")))
         text = output.getvalue()
-        self.assertIn("视频 2 | 成功 1 | 失败 1", text)
+        self.assertIn("视频 2 | 已生成字幕 1 | 已失败 1", text)
         self.assertIn("错误/修复记录：", text)
         self.assertIn("bad.mp4 [asr] CUDA failed", text)
         self.assertNotIn("ok.mp4", text)
-        self.assertIn("每视频句子数、Token、费用", text)
+        self.assertIn("每视频字幕条数、Token、费用", text)
         self.assertIn("RMB", text)
-        self.assertIn("最终失败消耗 DeepSeek 请求 2 | Token 345 | 预估 RMB 0.001234", text)
+        self.assertIn("已失败任务消耗 DeepSeek 请求 2 | Token 345 | 预估 RMB 0.001234", text)
 
     def test_batch_entry_uses_windows_line_endings(self) -> None:
         content = BATCH_PATH.read_bytes()
@@ -445,6 +405,127 @@ class HeadlessBatchTests(unittest.TestCase):
         self.assertIn("路径不存在", result.stderr)
         self.assertIn("Batch stopped. Exit code: 2", result.stdout)
         self.assertIn("Press any key to close this window.", result.stdout)
+
+    @unittest.skipUnless(os.name == "nt", "需要实际 Windows BAT 入口")
+    def test_batch_explicit_configuration_applies_to_actual_language(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_name:
+            root = Path(temp_name)
+            (root / "sample.mp4").write_bytes(b"")
+            config = root / "batch.toml"
+            config.write_text(batch.MODE_CONFIG_PATHS["batch"].read_text(encoding="utf-8").replace(
+                'source = "ja"', 'source = "en"'
+            ), encoding="utf-8")
+            result = subprocess.run(
+                ["cmd.exe", "/d", "/c", str(BATCH_PATH), "--config", str(config)],
+                input=f'"{root}"\n0\n\n0\n', capture_output=True, text=True, encoding="utf-8",
+                env=dict(os.environ, PYTHONIOENCODING="utf-8"), timeout=30,
+            )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("源语言 en →", result.stdout)
+        self.assertIn("已取消", result.stdout)
+
+    def test_reports_are_unique_even_when_clock_is_identical(self) -> None:
+        with tempfile.TemporaryDirectory() as name, mock.patch.object(batch, "PROJECT_ROOT", Path(name)), mock.patch.object(
+            batch, "datetime"
+        ) as clock:
+            clock.now.return_value = datetime(2026, 12, 18, 1, 0)
+            first = batch.write_reports(Path(name), [])
+            second = batch.write_reports(Path(name), [])
+            self.assertTrue(all(path.exists() for path in first + second))
+            self.assertEqual(len(set(first + second)), 4)
+
+    def test_claimed_publication_preserves_external_creation(self) -> None:
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name)
+            video, source, target = root / "v.mp4", root / "source.srt", root / "v.srt"
+            video.write_bytes(b"video")
+            source.write_text("1\n00:00:00,000 --> 00:00:01,000\nnew\n", encoding="utf-8")
+            coordinator = batch.BatchCoordinator(root / "state", batch.RESOURCE_POLICY, "unit")
+            claim = coordinator.claim(video, target, "settings", False, mock.Mock())
+            target.write_text("external file", encoding="utf-8")
+            with self.assertRaises(batch.CoordinationError):
+                batch._publish_srt_atomically(source, target, claim)
+            self.assertEqual(target.read_text(encoding="utf-8"), "external file")
+            claim.abort()
+
+    def test_claimed_existing_subtitle_is_backed_up_before_replacement(self) -> None:
+        with tempfile.TemporaryDirectory() as name, mock.patch.object(batch, "PROJECT_ROOT", Path(name)):
+            root = Path(name)
+            video, source, target = root / "v.mp4", root / "source.srt", root / "v.srt"
+            video.write_bytes(b"video")
+            source.write_text("replacement", encoding="utf-8")
+            target.write_text("original", encoding="utf-8")
+            coordinator = batch.BatchCoordinator(root / "state", batch.RESOURCE_POLICY, "unit")
+            claim = coordinator.claim(video, target, "settings", False, mock.Mock())
+            batch._publish_srt_atomically(source, target, claim)
+            backups = list((root / "~outputs-intermediate/VideoCaptioner/subtitle-backups").rglob("*.srt"))
+            self.assertEqual(len(backups), 1)
+            self.assertEqual(backups[0].read_text(encoding="utf-8"), "original")
+            self.assertEqual(target.read_text(encoding="utf-8"), "replacement")
+            claim.abort()
+
+    def test_atomic_creation_rejects_file_created_after_signature_check(self) -> None:
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name)
+            video, source, target = root / "v.mp4", root / "source.srt", root / "v.srt"
+            video.write_bytes(b"video")
+            source.write_text("new", encoding="utf-8")
+            claim = batch.BatchCoordinator(root / "state", batch.RESOURCE_POLICY, "unit").claim(
+                video, target, "settings", False, mock.Mock()
+            )
+            original_check = claim.check_output
+
+            def external_creation():
+                original_check()
+                target.write_text("created outside the batch", encoding="utf-8")
+
+            with mock.patch.object(claim, "check_output", side_effect=external_creation), self.assertRaises(
+                batch.CoordinationError
+            ):
+                batch._publish_srt_atomically(source, target, claim)
+            self.assertEqual(target.read_text(encoding="utf-8"), "created outside the batch")
+            claim.abort()
+
+    def test_coordinated_pipeline_waits_before_translation_without_resetting_progress(self) -> None:
+        with tempfile.TemporaryDirectory() as name, mock.patch.object(batch, "PROJECT_ROOT", Path(name)):
+            root = Path(name)
+            video = root / "v.mp4"
+            video.write_bytes(b"controlled input")
+            policy = dict(batch.RESOURCE_POLICY, poll_interval_seconds=0.01, admission_settle_seconds=0.01)
+            from videocaptioner_batch_coordination import ResourceSnapshot
+
+            sampler = mock.Mock()
+            sampler.sample.side_effect = [ResourceSnapshot(10, 10, 10), ResourceSnapshot(61, 10, 10), ResourceSnapshot(10, 10, 10)]
+            coordinator = batch.BatchCoordinator(root / "state", policy, "unit", sampler)
+            progress = mock.Mock()
+
+            def transcribe(_video, output, *_args):
+                output.write_text("1\n00:00:01,000 --> 00:00:02,000\nSource phrase\n", encoding="utf-8")
+
+            def translate(_video, _source, output, *_args):
+                output.write_text("1\n00:00:01,000 --> 00:00:02,000\n测试译文\nSource phrase\n", encoding="utf-8")
+
+            with mock.patch.object(batch, "_run_transcription", side_effect=transcribe), mock.patch.object(
+                batch, "_run_translation", side_effect=translate
+            ), mock.patch.object(batch, "ASR_CLEANUP_ENABLED", False):
+                prepared = batch._prepare_video(video, batch.BatchConfig("en", "zh-Hans"), progress, False, coordinator)
+                self.assertIsInstance(prepared, batch.PreparedVideo)
+                result = batch._process_downstream_video(prepared, "unused fixture key", progress)
+            self.assertEqual(result.status, "success")
+            waiting = [call.args for call in progress.update.call_args_list if "资源等待中" in call.args[1]]
+            self.assertEqual(waiting[0][0], 55)
+            messages = [call.args[1] for call in progress.update.call_args_list]
+            self.assertIn("翻译准备中：已校验源字幕（1 条，清理未启用）", messages)
+            self.assertNotIn("源字幕清理中", messages)
+            self.assertTrue(video.with_suffix(".srt").exists())
+
+    def test_coordination_failure_is_not_misclassified_by_project_path(self) -> None:
+        result = batch.VideoResult(video="same.mp4")
+        batch._record_failure(
+            result, batch.CoordinationError(r"输出冲突：D:\work\deepseek-caption\same.srt"), mock.Mock()
+        )
+        self.assertEqual(result.errors[0].stage, "coordination")
+        self.assertEqual(result.errors[0].category, "coordination")
 
     def test_missing_runtime_dependency_returns_to_menu(self) -> None:
         output = io.StringIO()
@@ -614,7 +695,6 @@ class HeadlessBatchTests(unittest.TestCase):
                 "2\n00:00:05,000 --> 00:00:06,000\n旧字幕\n",
             )
             transcribe.assert_not_called()
-            self.gpu_wait.assert_not_called()
 
     def test_intro_is_disabled_when_public_config_defaults_are_used(self) -> None:
         with tempfile.TemporaryDirectory() as temp_name:
@@ -754,7 +834,7 @@ class HeadlessBatchTests(unittest.TestCase):
             translated = root / "translated.srt"
             source.write_text("1\n00:00:00,000 --> 00:00:01,000\n原文。\n", encoding="utf-8")
             translated.write_text("1\n00:00:00,000 --> 00:00:01,000\n原文\n", encoding="utf-8")
-            with self.assertRaisesRegex(batch.StageError, "1/1 句缺少译文"):
+            with self.assertRaisesRegex(batch.StageError, "1/1 条缺少译文"):
                 batch.validate_bilingual_output(source, translated)
 
     def test_bilingual_output_accepts_complete_file_without_signal_snapshot(self) -> None:
@@ -1377,10 +1457,10 @@ class HeadlessBatchTests(unittest.TestCase):
         with mock.patch.object(batch.sys, "stdout", output):
             batch._print_failed_videos([deepseek, blank])
         text = output.getvalue()
-        self.assertIn("当前仍失败视频（2）", text)
-        self.assertIn(r"[deepseek_server] V:\folder\deepseek.mp4", text)
+        self.assertIn("已失败任务（2）", text)
+        self.assertIn(r"[翻译服务异常] V:\folder\deepseek.mp4", text)
         self.assertIn("原因：empty choices or content", text)
-        self.assertIn(r"[invalid_or_blank_srt] V:\folder\blank.mp4", text)
+        self.assertIn(r"[字幕校验失败] V:\folder\blank.mp4", text)
         self.assertIn("原因：SRT 为空白", text)
 
     def test_round_summary_counts_created_skipped_and_failed_results(self) -> None:
@@ -1412,12 +1492,12 @@ class HeadlessBatchTests(unittest.TestCase):
 
         text = output.getvalue()
         self.assertIn("=== 本轮统计 ===", text)
-        self.assertIn("新增 SRT 2 | 更新已有 SRT 1 | 失败 1", text)
-        self.assertIn("新增 SRT 详情：", text)
-        self.assertIn(r"V:\folder\created-1.srt（12 句）", text)
-        self.assertIn(r"V:\folder\created-2.srt（8 句）", text)
-        self.assertIn("更新已有 SRT 详情：", text)
-        self.assertIn(r"V:\folder\existing.srt（6 句）", text)
+        self.assertIn("已生成字幕 2 | 已处理现有字幕 1 | 已跳过 0 | 已失败 1", text)
+        self.assertIn("已生成字幕明细：", text)
+        self.assertIn(r"V:\folder\created-1.srt（12 条）", text)
+        self.assertIn(r"V:\folder\created-2.srt（8 条）", text)
+        self.assertIn("已处理现有字幕明细：", text)
+        self.assertIn(r"V:\folder\existing.srt（6 条）", text)
         self.assertNotIn("failed.srt", text)
 
     def test_progress_uses_a_fixed_multiline_region_per_video(self) -> None:
@@ -1433,7 +1513,7 @@ class HeadlessBatchTests(unittest.TestCase):
 
         self.assertGreater(len(lines), 3)
         self.assertIn("55%", lines[0])
-        self.assertEqual(lines[1], "    当前转录")
+        self.assertEqual(lines[1], "    转录中")
         self.assertTrue(all(line.startswith("    ") for line in lines[1:]))
         self.assertTrue(all(batch._display_width(line) <= 32 for line in lines))
         self.assertEqual("".join(line[4:] for line in lines[2:]), state.video)
@@ -1446,7 +1526,8 @@ class HeadlessBatchTests(unittest.TestCase):
         def fake_group(
             videos, current_config, key, progress, current_overwrite, **kwargs
         ):
-            self.assertEqual(kwargs, {"start_index": 1})
+            self.assertEqual(kwargs["start_index"], 1)
+            self.assertIsInstance(kwargs["coordinator"], batch.BatchCoordinator)
             events.extend(video.name for video in videos)
             failed = batch.VideoResult(video=str(first), status="error")
             failed.errors.append(

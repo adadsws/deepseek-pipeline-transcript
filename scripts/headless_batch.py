@@ -5,17 +5,20 @@ from __future__ import annotations
 import argparse
 import ctypes
 import csv
+import hashlib
 import json
 import logging
 import os
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 import unicodedata
+import uuid
 from collections import Counter
 from concurrent.futures import (
     FIRST_COMPLETED,
@@ -35,6 +38,14 @@ LOCAL_PATCH_DIR = PROJECT_ROOT / "local_patch"
 if str(LOCAL_PATCH_DIR) not in sys.path:
     sys.path.insert(0, str(LOCAL_PATCH_DIR))
 
+if __name__ == "__main__":
+    # 在导入任何配置快照前解析显式配置；其余参数仍由正式解析器统一处理。
+    bootstrap = argparse.ArgumentParser(add_help=False)
+    bootstrap.add_argument("--config", type=Path)
+    bootstrap_args, _ = bootstrap.parse_known_args()
+    if bootstrap_args.config is not None:
+        os.environ["VIDEOCAPTIONER_BATCH_CONFIG"] = str(bootstrap_args.config.resolve())
+
 from videocaptioner_project_config import (  # noqa: E402
     MODE_CONFIG_PATHS,
     ProjectConfigError,
@@ -47,10 +58,19 @@ from videocaptioner_asr_cleanup import (  # noqa: E402
     validate_source_srt_file,
 )
 from videocaptioner_video_formats import is_video_file  # noqa: E402
+from videocaptioner_batch_coordination import (  # noqa: E402
+    BatchCoordinator, CoordinationError, ResourceSampler, TaskClaim, canonical_path,
+)
+from videocaptioner_batch_status import (  # noqa: E402
+    ERROR_LABELS, compact_status, completed_status, failure_status, format_status,
+    transcription_status, translation_status,
+)
+
+INSTANCE_ID = f"{datetime.now():%Y%m%d-%H%M%S}-{os.getpid()}-{uuid.uuid4().hex[:8]}"
 
 
 # 所有运行参数只从三层 TOML 读取；这些模块常量只是本进程的配置快照。
-CONFIG_PATH = MODE_CONFIG_PATHS["batch"]
+CONFIG_PATH = Path(os.environ.get("VIDEOCAPTIONER_BATCH_CONFIG", MODE_CONFIG_PATHS["batch"]))
 EFFECTIVE_CONFIG = load_mode_settings("batch")
 SHARED_ROOT = resolve_project_path(get_value(EFFECTIVE_CONFIG, "paths.upstream_root"))
 # 固定源码跟随项目目录，避免移动项目后 editable 安装仍指向旧位置。
@@ -95,21 +115,8 @@ DEEPSEEK_PRICING_CNY_PER_MILLION = {
 VIDEO_EXTENSIONS = {
     str(item).lower() for item in get_value(EFFECTIVE_CONFIG, "input.video_extensions")
 }
-GPU_INDEX = int(get_value(EFFECTIVE_CONFIG, "gpu_gate.index"))
-GPU_BUSY_THRESHOLD_PERCENT = int(
-    get_value(EFFECTIVE_CONFIG, "gpu_gate.busy_threshold_percent")
-)
-GPU_POLL_INTERVAL_SECONDS = float(
-    get_value(EFFECTIVE_CONFIG, "gpu_gate.poll_interval_seconds")
-)
-GPU_QUERY_TIMEOUT_SECONDS = float(
-    get_value(EFFECTIVE_CONFIG, "gpu_gate.query_timeout_seconds")
-)
-GPU_REQUIRED_LOW_READINGS = int(
-    get_value(EFFECTIVE_CONFIG, "gpu_gate.required_low_readings_after_busy")
-)
+RESOURCE_POLICY = get_value(EFFECTIVE_CONFIG, "resource_gate")
 CONSOLE_WRAP_SAFETY_COLUMNS = 8
-CONSOLE_MIN_PATH_COLUMNS = 28
 
 FIXED_CONFIG = {
     "asr_model": get_value(EFFECTIVE_CONFIG, "transcription.model"),
@@ -269,6 +276,8 @@ class VideoResult:
     duration_seconds: float = 0.0
     token_usage: TokenUsage = field(default_factory=TokenUsage)
     errors: list[ErrorEvent] = field(default_factory=list)
+    intro_status: str = ""
+    status_message: str = ""
 
 
 @dataclass
@@ -283,6 +292,7 @@ class PreparedVideo:
     source_srt: Path
     translated_srt: Path
     destination: Path
+    claim: TaskClaim | None = None
 
 
 class _SilentProgress:
@@ -434,7 +444,39 @@ def _timeline_bounds_milliseconds(timeline: str, cue_index: int) -> tuple[int, i
     )
 
 
-def write_srt_with_intro(source: Path, output: Path) -> tuple[int, bool]:
+@dataclass(frozen=True)
+class IntroWriteResult:
+    """实际写入结果；署名状态由前后时间轴和数量比较得出。"""
+
+    real_count: int
+    intro_present: bool
+    status: str
+
+
+def _intro_result_status(entries: list, intro_start_ms: int | None) -> str:
+    existing = [entry for entry in entries if INTRO_SUBTITLE_TEXT and "\n".join(entry[1]).strip() == INTRO_SUBTITLE_TEXT]
+    if intro_start_ms is not None:
+        if not existing:
+            return "已添加署名"
+        wanted = (intro_start_ms, intro_start_ms + INTRO_SUBTITLE_DURATION_MS)
+        kept = any(_timeline_bounds_milliseconds(timeline, 0) == wanted for timeline, _ in existing)
+        if len(existing) > 1:
+            return "已去重署名" if kept else "已去重并调整署名位置"
+        return "已保留署名" if kept else "已调整署名位置"
+    if not INTRO_SUBTITLE_ENABLED:
+        reason = "未启用"
+    elif not INTRO_SUBTITLE_TEXT:
+        reason = "未配置文字"
+    elif INTRO_SUBTITLE_DURATION_MS <= 0:
+        reason = "署名时长无效"
+    else:
+        reason = "无可用时间段"
+    if existing:
+        return f"已移除署名：{reason}"
+    return f"已跳过署名：{reason}"
+
+
+def write_srt_with_intro_details(source: Path, output: Path) -> IntroWriteResult:
     """优先在片头加入配置署名；片头被占用时改放到首个合格空隙中央。"""
     entries = _read_complete_srt_entries(source)
     real_entries = [
@@ -488,7 +530,13 @@ def write_srt_with_intro(source: Path, output: Path) -> tuple[int, bool]:
         for index, (timeline, body) in enumerate(output_entries, start=1)
     )
     output.write_text(content + "\n", encoding="utf-8", newline="\n")
-    return len(real_entries), intro_start_ms is not None
+    return IntroWriteResult(len(real_entries), intro_start_ms is not None, _intro_result_status(entries, intro_start_ms))
+
+
+def write_srt_with_intro(source: Path, output: Path) -> tuple[int, bool]:
+    """保留已有两项返回值接口；批处理使用详细结果展示真实署名动作。"""
+    result = write_srt_with_intro_details(source, output)
+    return result.real_count, result.intro_present
 
 
 def validate_complete_srt(path: Path) -> int:
@@ -530,17 +578,17 @@ def validate_bilingual_output(source_srt: Path, translated_srt: Path) -> int:
             missing.append(index)
     if altered:
         preview = ",".join(map(str, altered[:10]))
-        raise StageError("translate", f"DeepSeek 双语结果中的原文不匹配：第 {preview} 句")
+        raise StageError("translate", f"DeepSeek 双语结果中的原文不匹配：第 {preview} 条")
     if missing:
         preview = ",".join(map(str, missing[:10]))
         raise StageError(
             "translate",
-            f"DeepSeek 翻译部分失败：{len(missing)}/{len(source_bodies)} 句缺少译文（第 {preview} 句）",
+            f"DeepSeek 翻译部分失败：{len(missing)}/{len(source_bodies)} 条缺少译文（第 {preview} 条）",
         )
     return len(translated_bodies)
 
 
-def _publish_srt_atomically(source: Path, destination: Path) -> None:
+def _publish_srt_atomically(source: Path, destination: Path, claim: TaskClaim | None = None) -> None:
     """在目标目录内先写临时文件，再原子替换正式 SRT。"""
     destination.parent.mkdir(parents=True, exist_ok=True)
     descriptor, temporary_name = tempfile.mkstemp(
@@ -550,6 +598,27 @@ def _publish_srt_atomically(source: Path, destination: Path) -> None:
     temporary = Path(temporary_name)
     try:
         shutil.copy2(source, temporary)
+        if claim is not None:
+            claim.check_output()
+            if claim.initial_signature is not None:
+                # 有意更新已有字幕时保留前一版本；不会把备份放到视频目录。
+                key = hashlib.sha256(canonical_path(destination).encode()).hexdigest()[:16]
+                backup_root = _configured_project_path("subtitle_backups") / key
+                backup_root.mkdir(parents=True, exist_ok=True)
+                backup = backup_root / f"{INSTANCE_ID}-{uuid.uuid4().hex}.srt"
+                with backup.open("xb") as stream, destination.open("rb") as previous:
+                    shutil.copyfileobj(previous, stream)
+                claim.check_output()
+            else:
+                # Windows rename 不覆盖已存在目标；POSIX 使用同目录原子硬链接。
+                try:
+                    if os.name == "nt":
+                        os.rename(temporary, destination)
+                    else:
+                        os.link(temporary, destination)
+                except FileExistsError as exc:
+                    raise CoordinationError("目标字幕在发布时已存在，保留现有文件") from exc
+                return
         os.replace(temporary, destination)
     finally:
         temporary.unlink(missing_ok=True)
@@ -558,6 +627,8 @@ def _publish_srt_atomically(source: Path, destination: Path) -> None:
 def classify_error(stage: str, message: str) -> str:
     """将错误归入稳定、可统计的类别。"""
     text = message.casefold()
+    if stage == "coordination":
+        return "coordination"
     if stage == "translate" or "deepseek" in text:
         if any(token in text for token in ("401", "403", "unauthorized", "forbidden", "api key", "api_key", "鉴权", "密钥")):
             return "deepseek_auth"
@@ -590,11 +661,13 @@ def sanitise_error(message: str) -> str:
 
 def _record_failure(result: VideoResult, exc: Exception, progress: object) -> None:
     """统一记录阶段失败，保证分类、脱敏和进度状态一致。"""
-    stage = exc.stage if isinstance(exc, StageError) else "unknown"
+    stage = exc.stage if isinstance(exc, (StageError, CoordinationError)) else "unknown"
     category = classify_error(stage, str(exc))
     result.errors.append(ErrorEvent(category, stage, sanitise_error(str(exc))))
     result.status = "error"
-    progress.update(100, f"失败：{category}")
+    output = Path(result.output or Path(result.video).with_suffix(".srt"))
+    result.status_message = failure_status(category, sanitise_error(str(exc)), output_exists=output.is_file())
+    progress.update(100, result.status_message)
 
 
 def _empty_translation_keys(response_dict: object, reflect: bool = False) -> list[str]:
@@ -682,25 +755,27 @@ def _format_remaining(seconds: float) -> str:
 
 
 def _progress_detail_label(message: str) -> str:
-    """将上游详情压缩为路径前的阶段或最终状态。"""
-    if message.startswith("转录"):
-        return "当前转录："
-    if message.startswith("翻译"):
-        return "当前翻译："
-    if message.startswith("已有同名 SRT 已加入署名"):
-        count = re.search(r"（(\d+) 句）", message)
-        return f"已有 SRT 已加入署名（{count.group(1)} 句）" if count else "已有 SRT 已加入署名"
-    if message.startswith(("完成", "失败")):
+    """状态层保留阶段结果、重试原因和署名结果，不再压缩成泛化阶段名。"""
+    return format_status(message)
+
+
+def _fit_status_label(message: str, max_columns: int) -> str:
+    """状态超宽时先省略条数，为实际结果及影片路径保留空间。"""
+    def head(text: str, columns: int) -> str:
+        if _display_width(text) <= columns:
+            return text
+        limit = max(0, columns - 3)
+        result = ""
+        for char in text:
+            if _display_width(result + char) > limit:
+                break
+            result += char
+        return result + "." * min(3, columns)
+
+    if _display_width(message) <= max_columns:
         return message
-    if message == "校验并发布":
-        return "当前校验并发布："
-    if message == "准备":
-        return "准备："
-    if message == "GPU 可用":
-        return "GPU 可用："
-    if message.startswith(("等待 GPU", "确认 GPU 空闲")):
-        return f"{message}："
-    return f"当前状态：{message}"
+    without_count = re.sub(r"^(已生成|已处理|已复用)\d+条", r"\1", message)
+    return head(without_count, max_columns)
 
 
 def _enable_console_cursor_rewrite() -> bool:
@@ -724,71 +799,6 @@ def _enable_console_cursor_rewrite() -> bool:
         return False
 
 
-def _query_gpu_utilization() -> int | None:
-    """读取配置 GPU 的整体核心利用率；不可用时返回 None。"""
-    try:
-        completed = subprocess.run(
-            [
-                "nvidia-smi",
-                "-i",
-                str(GPU_INDEX),
-                "--query-gpu=utilization.gpu",
-                "--format=csv,noheader,nounits",
-            ],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="ignore",
-            timeout=GPU_QUERY_TIMEOUT_SECONDS,
-            check=False,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
-    except (OSError, subprocess.SubprocessError) as exc:
-        logging.warning("无法查询 GPU 占用率，将继续处理：%s", exc)
-        return None
-
-    if completed.returncode != 0:
-        detail = completed.stderr.strip() or f"exit code {completed.returncode}"
-        logging.warning("无法查询 GPU 占用率，将继续处理：%s", detail)
-        return None
-
-    first_line = next((line.strip() for line in completed.stdout.splitlines() if line.strip()), "")
-    try:
-        return max(0, min(100, int(float(first_line))))
-    except ValueError:
-        logging.warning("无法解析 GPU 占用率，将继续处理：%r", first_line)
-        return None
-
-
-def _wait_for_gpu(
-    progress: "ConsoleProgress",
-    threshold: int = GPU_BUSY_THRESHOLD_PERCENT,
-    poll_interval: float = GPU_POLL_INTERVAL_SECONDS,
-) -> None:
-    """GPU 过忙时等待；开始等待后需连续两次读数不高于阈值。"""
-    if not get_value(EFFECTIVE_CONFIG, "gpu_gate.enabled"):
-        return
-    has_waited = False
-    low_samples = 0
-    while True:
-        utilization = _query_gpu_utilization()
-        if utilization is None:
-            return
-        if utilization <= threshold:
-            if not has_waited:
-                return
-            low_samples += 1
-            if low_samples >= GPU_REQUIRED_LOW_READINGS:
-                progress.update(0, "GPU 可用")
-                return
-            progress.update(0, f"确认 GPU 空闲（{utilization}%）")
-        else:
-            has_waited = True
-            low_samples = 0
-            progress.update(0, f"等待 GPU（{utilization}%）")
-        time.sleep(poll_interval)
-
-
 @dataclass
 class _ProgressState:
     """保存单个视频的独立显示状态。"""
@@ -796,7 +806,7 @@ class _ProgressState:
     index: int
     video: str
     percent: int = 0
-    message: str = "准备"
+    message: str = "准备中"
     settled: bool = False
     counts_toward_eta: bool = True
     columns: int = 100
@@ -820,7 +830,7 @@ class _VideoProgress:
 class ConsoleProgress:
     """在普通 CMD 中为每个视频原位维护固定单行进度区域。"""
 
-    def __init__(self, total: int, eta_videos: set[str] | None = None):
+    def __init__(self, total: int, eta_videos: set[str] | None = None, on_status: Callable[[dict], None] | None = None):
         self.total = max(total, 1)
         self.index = 0
         self.video = ""
@@ -833,6 +843,7 @@ class ConsoleProgress:
         self._states: dict[int, _ProgressState] = {}
         self._current: _VideoProgress | None = None
         self._lock = threading.RLock()
+        self._on_status = on_status
 
     def begin(self, index: int, video: Path) -> _VideoProgress:
         with self._lock:
@@ -850,6 +861,7 @@ class ConsoleProgress:
                 counts_toward_eta=counts_toward_eta,
                 columns=columns,
             )
+            self._trace_status(self._states[index])
             handle = _VideoProgress(self, index)
             self._current = handle
             state = self._states[index]
@@ -894,12 +906,9 @@ class ConsoleProgress:
             - _display_width(indent)
             - CONSOLE_WRAP_SAFETY_COLUMNS,
         )
-        label = _truncate_display_tail(
-            _progress_detail_label(state.message).rstrip("："),
-            usable_width,
-        )
+        label_lines = _wrap_display_text(_progress_detail_label(state.message), usable_width)
         path_lines = _wrap_display_text(state.video, usable_width)
-        return [indent + label, *(indent + line for line in path_lines)]
+        return [*(indent + line for line in label_lines), *(indent + line for line in path_lines)]
 
     def _render_lines(self, state: _ProgressState) -> list[str]:
         progress_line = self._progress_line(state)
@@ -911,20 +920,12 @@ class ConsoleProgress:
         # 交互终端因此固定为一行，最终汇总和报告仍提供完整路径。
         safe_width = max(1, state.columns - CONSOLE_WRAP_SAFETY_COLUMNS)
         separator = " | "
-        label = _progress_detail_label(state.message).rstrip("：")
+        label = compact_status(state.message)
         prefix = progress_line + separator
-        preserve_label = state.message.startswith(
-            ("已有同名 SRT 已加入署名", "完成", "失败")
-        )
-        reserved_path_width = 3 if preserve_label else CONSOLE_MIN_PATH_COLUMNS
-        label_budget = max(
-            1,
-            safe_width
-            - _display_width(prefix)
-            - _display_width(separator)
-            - reserved_path_width,
-        )
-        label = _truncate_display_tail(label, label_budget)
+        body_width = max(1, safe_width - _display_width(prefix + separator))
+        # 所有阶段（包括完成和失败）都把至少半个正文区域留给路径。
+        label_budget = max(1, body_width // 2)
+        label = _fit_status_label(label, label_budget)
         fixed = prefix + label
         path_budget = safe_width - _display_width(fixed + separator)
         if path_budget <= 3:
@@ -942,6 +943,7 @@ class ConsoleProgress:
                 return
             state.percent = percent
             state.message = message
+            self._trace_status(state)
             self.index = state.index
             self.video = state.video
             rendered_lines = self._render_lines(state)
@@ -968,6 +970,11 @@ class ConsoleProgress:
                     output.append(f"\x1b[{distance}B")
                 sys.stdout.write("".join(output))
                 sys.stdout.flush()
+
+    def _trace_status(self, state: _ProgressState) -> None:
+        if self._on_status is not None:
+            self._on_status({"video": state.video, "index": state.index, "percent": state.percent,
+                             "status_message": _progress_detail_label(state.message)})
 
     def update(self, percent: int, message: str) -> None:
         """兼容单视频调用；并发流水线应使用 begin() 返回的句柄。"""
@@ -1065,7 +1072,7 @@ def _prepare_shared_runtime() -> None:
         install as install_translation_resilience_fix,
     )
 
-    install_logging_fix()
+    install_logging_fix(instance_id=INSTANCE_ID)
     install_audio_conversion_fix()
     install_request_logger_fix()
     install_translation_resilience_fix()
@@ -1214,7 +1221,7 @@ def _run_translation(
     thread.progress.connect(progress)
     thread.error.connect(error_messages.append)
     thread.finished.connect(lambda _video, _subtitle: finished.append(True))
-    with capture_llm_usage(token_usage.add_response):
+    with capture_llm_usage(token_usage.add_response, on_status=lambda message: progress(0, message)):
         thread.run()
     if error_messages:
         raise StageError("translate", error_messages[-1])
@@ -1226,12 +1233,12 @@ def _print_failed_videos(failed: list[VideoResult]) -> None:
     """集中显示当前仍失败的视频完整路径和最后错误。"""
     if not failed:
         return
-    print(f"\n=== 当前仍失败视频（{len(failed)}）===")
+    print(f"\n=== 已失败任务（{len(failed)}）===")
     for item in failed:
         latest = item.errors[-1] if item.errors else None
         category = latest.category if latest else "unknown"
         message = latest.message if latest else "未记录错误详情"
-        print(f"[{category}] {item.video}")
+        print(f"[{ERROR_LABELS.get(category, '处理异常')}] {item.video}")
         print(f"  原因：{message}")
 
 
@@ -1240,13 +1247,14 @@ def _print_round_summary(round_results: list[VideoResult]) -> None:
     statuses = Counter(item.status for item in round_results)
     print("\n=== 本轮统计 ===")
     print(
-        f"新增 SRT {statuses['success']} | "
-        f"更新已有 SRT {statuses['updated_existing']} | "
-        f"失败 {statuses['error']}"
+        f"已生成字幕 {statuses['success']} | "
+        f"已处理现有字幕 {statuses['updated_existing']} | "
+        f"已跳过 {statuses['reused']} | 已失败 {statuses['error']}"
     )
     detail_groups = (
-        ("新增 SRT 详情", "success"),
-        ("更新已有 SRT 详情", "updated_existing"),
+        ("已生成字幕明细", "success"),
+        ("已处理现有字幕明细", "updated_existing"),
+        ("已跳过任务明细", "reused"),
     )
     for title, status in detail_groups:
         items = [item for item in round_results if item.status == status]
@@ -1255,14 +1263,60 @@ def _print_round_summary(round_results: list[VideoResult]) -> None:
         print(f"{title}：")
         for item in items:
             output = item.output or str(Path(item.video).with_suffix(".srt"))
-            print(f"  - {output}（{item.final_sentence_count} 句）")
+            print(f"  - {output}（{item.final_sentence_count} 条）")
 
 
 def _prepare_video(
+    video: Path, config: BatchConfig, progress: object, overwrite: bool,
+    coordinator: BatchCoordinator | None = None,
+) -> PreparedVideo | VideoResult:
+    """正式入口先认领任务和输出，所有权持续到下游发布结束。"""
+    claim = None
+    try:
+        if coordinator is not None:
+            relevant = {
+                name: get_value(EFFECTIVE_CONFIG, name)
+                for name in ("transcription", "translation", "intro_subtitle", "output")
+            }
+            relevant["language"] = asdict(config)
+            fingerprint = hashlib.sha256(json.dumps(relevant, sort_keys=True).encode()).hexdigest()
+            claim = coordinator.claim(video, video.with_suffix(".srt"), fingerprint, overwrite, progress)
+            if claim.reused_result is not None:
+                validate_complete_srt(claim.output)
+                result = VideoResult(
+                    video=str(video), output=str(claim.output), status="reused",
+                    final_sentence_count=int(claim.reused_result.get("final_sentence_count", 0)),
+                    started_at=datetime.now().isoformat(timespec="seconds"),
+                )
+                result.intro_status = "已跳过署名处理：复用成品"
+                result.status_message = completed_status("reused", result.final_sentence_count, result.intro_status)
+                progress.update(100, result.status_message)
+                return _finish_result(result, time.monotonic())
+            stage = "已有字幕" if claim.initial_signature is not None and not overwrite else "转录"
+            coordinator.wait_resources(progress, stage)
+        prepared = _prepare_video_core(video, config, progress, overwrite, claim)
+        if claim is not None:
+            if isinstance(prepared, PreparedVideo):
+                prepared.claim = claim
+            else:
+                claim.finish(asdict(prepared))
+        return prepared
+    except BaseException as exc:
+        if claim is not None:
+            claim.abort()
+        if not isinstance(exc, Exception):
+            raise
+        result = VideoResult(video=str(video), output=str(video.with_suffix(".srt")))
+        _record_failure(result, exc, progress)
+        return _finish_result(result, time.monotonic())
+
+
+def _prepare_video_core(
     video: Path,
     config: BatchConfig,
     progress: object,
     overwrite: bool,
+    claim: TaskClaim | None = None,
 ) -> PreparedVideo | VideoResult:
     """只完成单个视频的 GPU 转录，随后把临时源字幕交给下游工位。"""
     started = time.monotonic()
@@ -1272,22 +1326,24 @@ def _prepare_video(
 
     if destination.is_file() and not overwrite:
         try:
+            progress.update(0, "字幕校验与保存中")
             batch_temp_dir = _configured_project_path("temp")
             batch_temp_dir.mkdir(parents=True, exist_ok=True)
             with tempfile.TemporaryDirectory(
                 prefix="videocaptioner-intro-", dir=batch_temp_dir
             ) as temp_name:
                 updated_srt = Path(temp_name) / "with-intro.srt"
-                result.final_sentence_count, _intro_added = write_srt_with_intro(
-                    destination, updated_srt
-                )
+                written = write_srt_with_intro_details(destination, updated_srt)
+                result.final_sentence_count = written.real_count
                 validate_complete_srt(updated_srt)
-                _publish_srt_atomically(updated_srt, destination)
+                if claim is None:
+                    _publish_srt_atomically(updated_srt, destination)
+                else:
+                    _publish_srt_atomically(updated_srt, destination, claim)
             result.status = "updated_existing"
-            progress.update(
-                100,
-                f"已有同名 SRT 已加入署名（{result.final_sentence_count} 句）",
-            )
+            result.intro_status = written.status
+            result.status_message = completed_status(result.status, result.final_sentence_count, result.intro_status)
+            progress.update(100, result.status_message)
         except Exception as exc:
             _record_failure(result, exc, progress)
         return _finish_result(result, started)
@@ -1296,7 +1352,6 @@ def _prepare_video(
     batch_temp_dir = _configured_project_path("temp")
     batch_temp_dir.mkdir(parents=True, exist_ok=True)
     try:
-        _wait_for_gpu(progress)
         temp_owner = tempfile.TemporaryDirectory(
             prefix="videocaptioner-batch-", dir=batch_temp_dir
         )
@@ -1309,7 +1364,7 @@ def _prepare_video(
             source_srt,
             config,
             lambda value, message: progress.update(
-                int(value * 0.55), f"转录：{message}"
+                int(value * 0.55), transcription_status(message)
             ),
         )
         try:
@@ -1320,7 +1375,7 @@ def _prepare_video(
         translated_srt.unlink(missing_ok=True)
         progress.update(
             55,
-            f"转录完成（原始 {raw_sentence_count} 句），进入源字幕后处理",
+            f"后处理等待中：已完成转录（原始 {raw_sentence_count} 条）",
         )
         return PreparedVideo(
             video=video,
@@ -1347,6 +1402,9 @@ def _process_downstream_video(
     """在下游工位完成源字幕清理、翻译、终检和独立发布。"""
     result = prepared.result
     try:
+        if prepared.claim is not None:
+            prepared.claim.coordinator.wait_resources(progress, "字幕后处理与翻译", percent=55)
+        progress.update(55, "源字幕清理中" if ASR_CLEANUP_ENABLED else "源字幕校验中")
         if ASR_CLEANUP_ENABLED:
             try:
                 cleanup = clean_source_srt_file(prepared.source_srt)
@@ -1365,13 +1423,15 @@ def _process_downstream_video(
             cleanup_text = (
                 f"，删除连续重复 {result.asr_removed_consecutive_duplicates}"
                 f"、反向时间轴 {result.asr_removed_invalid_timelines}"
-                f"、无效编码 cue {result.asr_removed_invalid_encoding_cues}"
+                f"、无效编码 {result.asr_removed_invalid_encoding_cues}"
             )
-        progress.update(
-            55,
-            f"源字幕后处理完成（{result.raw_source_sentence_count} → "
-            f"{result.source_sentence_count} 句{cleanup_text}）",
+        source_status = (
+            f"翻译准备中：已清理源字幕（{result.raw_source_sentence_count} → "
+            f"{result.source_sentence_count} 条{cleanup_text}）"
+            if ASR_CLEANUP_ENABLED else
+            f"翻译准备中：已校验源字幕（{result.source_sentence_count} 条，清理未启用）"
         )
+        progress.update(55, source_status)
         _run_translation(
             prepared.video,
             prepared.source_srt,
@@ -1379,7 +1439,7 @@ def _process_downstream_video(
             prepared.config,
             api_key,
             lambda value, message: progress.update(
-                55 + int(value * 0.4), f"翻译：{message}"
+                55 + int(value * 0.4), translation_status(message)
             ),
             result.token_usage,
         )
@@ -1390,7 +1450,7 @@ def _process_downstream_video(
         except StageError as exc:
             if exc.stage != "translate" or "翻译前后句数不一致" not in str(exc):
                 raise
-            progress.update(95, "成品字幕缺句，重新翻译一次")
+            progress.update(95, "重新翻译中：成品字幕缺句")
             from videocaptioner_translation_resilience_fix import fresh_translation_attempt
 
             with fresh_translation_attempt():
@@ -1398,30 +1458,41 @@ def _process_downstream_video(
                     prepared.video, prepared.source_srt, prepared.translated_srt,
                     prepared.config, api_key,
                     lambda value, message: progress.update(
-                        55 + int(value * 0.4), f"翻译重试：{message}"
+                        55 + int(value * 0.4), translation_status(message, retry=True)
                     ),
                     result.token_usage,
                 )
             result.final_sentence_count = validate_bilingual_output(
                 prepared.source_srt, prepared.translated_srt
             )
-        progress.update(97, "校验并发布")
+        progress.update(97, "字幕校验与保存中")
         credited_srt = prepared.translated_srt.with_name("credited.srt")
-        real_cue_count, intro_added = write_srt_with_intro(
-            prepared.translated_srt, credited_srt
-        )
+        written = write_srt_with_intro_details(prepared.translated_srt, credited_srt)
+        real_cue_count, intro_added = written.real_count, written.intro_present
         if real_cue_count != result.final_sentence_count:
             raise StageError("validate", "加入片头署名前后真实字幕句数不一致")
         expected_cues = result.final_sentence_count + int(intro_added)
         if validate_complete_srt(credited_srt) != expected_cues:
             raise StageError("validate", "加入片头署名后的 SRT 校验失败")
-        _publish_srt_atomically(credited_srt, prepared.destination)
+        if prepared.claim is None:
+            _publish_srt_atomically(credited_srt, prepared.destination)
+        else:
+            _publish_srt_atomically(credited_srt, prepared.destination, prepared.claim)
         result.status = "success"
-        progress.update(100, f"完成（{result.final_sentence_count} 句）")
+        result.intro_status = written.status
+        result.status_message = completed_status(result.status, result.final_sentence_count, result.intro_status)
+        progress.update(100, result.status_message)
     except Exception as exc:
         _record_failure(result, exc, progress)
     finally:
-        prepared.temp_owner.cleanup()
+        try:
+            prepared.temp_owner.cleanup()
+        finally:
+            if prepared.claim is not None:
+                try:
+                    prepared.claim.finish(asdict(result))
+                except CoordinationError as exc:
+                    _record_failure(result, exc, progress)
     return _finish_result(result, prepared.started)
 
 
@@ -1452,6 +1523,7 @@ def process_video_group(
     overwrite: bool,
     *,
     start_index: int = 1,
+    coordinator: BatchCoordinator | None = None,
 ) -> list[VideoResult]:
     """以滑动在途窗口调度转录到发布的完整视频流水线。"""
     if not videos:
@@ -1486,12 +1558,8 @@ def process_video_group(
                 collect_finished(done)
 
             video_progress = progress.begin(start_index + offset, video)
-            prepared = _prepare_video(
-                video,
-                config,
-                video_progress,
-                overwrite,
-            )
+            options = {} if coordinator is None else {"coordinator": coordinator}
+            prepared = _prepare_video(video, config, video_progress, overwrite, **options)
             if isinstance(prepared, VideoResult):
                 resolved[str(video)] = prepared
                 video_progress.finish_line()
@@ -1564,7 +1632,7 @@ def write_reports(input_path: Path, results: Iterable[VideoResult]) -> tuple[Pat
     rows = list(results)
     report_dir = _configured_project_path("reports")
     report_dir.mkdir(parents=True, exist_ok=True)
-    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    stamp = f"{datetime.now():%Y%m%d-%H%M%S-%f}-{os.getpid()}-{uuid.uuid4().hex[:8]}"
     json_path = report_dir / f"VideoCaptioner-batch-report-{stamp}.json"
     csv_path = report_dir / f"VideoCaptioner-batch-report-{stamp}.csv"
     payload = {
@@ -1585,13 +1653,16 @@ def write_reports(input_path: Path, results: Iterable[VideoResult]) -> tuple[Pat
             for item in rows
         ],
     }
-    json_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    payload["instance_id"] = INSTANCE_ID
+    with json_path.open("x", encoding="utf-8") as stream:
+        json.dump(payload, stream, ensure_ascii=False, indent=2)
 
-    with csv_path.open("w", encoding="utf-8-sig", newline="") as stream:
+    with csv_path.open("x", encoding="utf-8-sig", newline="") as stream:
         writer = csv.DictWriter(
             stream,
             fieldnames=[
                 "video", "output", "status", "raw_source_sentence_count",
+                "status_message", "intro_status",
                 "source_sentence_count", "final_sentence_count",
                 "asr_removed_consecutive_duplicates",
                 "asr_removed_invalid_timelines",
@@ -1610,6 +1681,8 @@ def write_reports(input_path: Path, results: Iterable[VideoResult]) -> tuple[Pat
                     "video": item.video,
                     "output": item.output,
                     "status": item.status,
+                    "status_message": item.status_message,
+                    "intro_status": item.intro_status,
                     "raw_source_sentence_count": item.raw_source_sentence_count,
                     "source_sentence_count": item.source_sentence_count,
                     "final_sentence_count": item.final_sentence_count,
@@ -1638,11 +1711,12 @@ def print_summary(results: list[VideoResult], report_paths: tuple[Path, Path]) -
     total_usage = summary["token_usage"]
     failed_usage = summary["failed_token_usage"]
     status_labels = {
-        "success": "成功",
-        "updated_existing": "更新已有",
-        "error": "失败",
+        "success": "已生成字幕",
+        "updated_existing": "已处理现有字幕",
+        "reused": "已跳过",
+        "error": "已失败",
     }
-    status_order = ["success", "updated_existing", "error"]
+    status_order = ["success", "updated_existing", "reused", "error"]
     status_text = " | ".join(
         f"{status_labels.get(name, name)} {statuses[name]}"
         for name in status_order
@@ -1651,7 +1725,7 @@ def print_summary(results: list[VideoResult], report_paths: tuple[Path, Path]) -
     print("\n=== 批次完成 ===")
     print(f"视频 {len(results)} | {status_text}")
     print(
-        f"句子 ASR 原始 {summary['total_raw_source_sentences']:,} | "
+        f"字幕条数 原始转录 {summary['total_raw_source_sentences']:,} | "
         f"清理后 {summary['total_source_sentences']:,} | "
         f"最终 {summary['total_final_sentences']:,}"
     )
@@ -1678,7 +1752,7 @@ def print_summary(results: list[VideoResult], report_paths: tuple[Path, Path]) -
     )
     if statuses["error"]:
         print(
-            f"最终失败消耗 DeepSeek 请求 {failed_usage['api_requests']} | "
+            f"已失败任务消耗 DeepSeek 请求 {failed_usage['api_requests']} | "
             f"Token {failed_usage['total_tokens']:,} | "
             f"预估 RMB {failed_usage['estimated_cost_cny']:.6f}"
         )
@@ -1690,7 +1764,7 @@ def print_summary(results: list[VideoResult], report_paths: tuple[Path, Path]) -
                 continue
             latest = item.errors[-1]
             print(f"  - {Path(item.video).name} [{latest.category}] {latest.message}")
-    print("每视频句子数、Token、费用和完整错误见报告：")
+    print("每视频字幕条数、Token、费用和完整错误见报告：")
     print(f"  JSON {report_paths[0]}")
     print(f"  CSV  {report_paths[1]}")
 
@@ -1700,6 +1774,8 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("path", nargs="?", help="视频文件或包含视频的目录")
     parser.add_argument("--overwrite", action="store_true", help="覆盖视频旁已有的同名 SRT")
     parser.add_argument("--scan-only", action="store_true", help="仅扫描并统计视频，不转录、翻译或修改素材")
+    parser.add_argument("--resource-status", action="store_true", help="仅显示 CPU、物理内存和显存总占用")
+    parser.add_argument("--config", type=Path, help="为本实例选择完整批处理 TOML，不叠加本机覆盖")
     return parser.parse_args(argv)
 
 
@@ -1763,7 +1839,12 @@ def _run_batch(raw_path: str, overwrite: bool, confirm: bool = False) -> int:
             print(f"错误：{exc}", file=sys.stderr)
             return 2
 
-    batch_id = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+    try:
+        coordinator = BatchCoordinator(_configured_project_path("coordination"), RESOURCE_POLICY, INSTANCE_ID)
+    except (OSError, sqlite3.Error, CoordinationError) as exc:
+        print(f"无法准备多窗口协调状态：{exc}", file=sys.stderr)
+        return 2
+    batch_id = f"{INSTANCE_ID}-{uuid.uuid4().hex[:8]}"
     journal = BatchEventJournal(batch_id)
     journal.write(
         "batch_started",
@@ -1772,6 +1853,7 @@ def _run_batch(raw_path: str, overwrite: bool, confirm: bool = False) -> int:
         source_language=config.source_language,
         target_language=config.target_language,
         overwrite=overwrite,
+        instance_id=INSTANCE_ID,
     )
     for video in videos:
         journal.write(
@@ -1786,7 +1868,8 @@ def _run_batch(raw_path: str, overwrite: bool, confirm: bool = False) -> int:
         for video in videos
         if overwrite or not video.with_suffix(".srt").is_file()
     }
-    progress = ConsoleProgress(len(videos), eta_videos=eta_videos)
+    progress = ConsoleProgress(len(videos), eta_videos=eta_videos,
+                               on_status=lambda detail: journal.write("status_changed", **detail))
     results = process_video_group(
         videos,
         config,
@@ -1794,6 +1877,7 @@ def _run_batch(raw_path: str, overwrite: bool, confirm: bool = False) -> int:
         progress,
         overwrite,
         start_index=1,
+        coordinator=coordinator,
     )
     for result in results:
         journal.write(
@@ -1874,6 +1958,18 @@ def _interactive_main(overwrite: bool) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     args = _parse_args(argv)
+    if args.resource_status:
+        try:
+            values = ResourceSampler(RESOURCE_POLICY).sample().values()
+        except (OSError, ValueError, CoordinationError, subprocess.SubprocessError) as exc:
+            print(f"资源读数不可用：{exc}", file=sys.stderr)
+            return 2
+        print(json.dumps({"usage_percent": values, "limits_percent": {
+            "CPU": RESOURCE_POLICY["cpu_max_percent"],
+            "物理内存": RESOURCE_POLICY["memory_max_percent"],
+            "显存": RESOURCE_POLICY["vram_max_percent"],
+        }}, ensure_ascii=False))
+        return 0
     if args.scan_only:
         if not args.path:
             print("错误：--scan-only 需要视频文件或目录路径", file=sys.stderr)
@@ -1899,4 +1995,7 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    from videocaptioner_process_lifetime import protect_child_processes
+
+    protect_child_processes()
     raise SystemExit(main())

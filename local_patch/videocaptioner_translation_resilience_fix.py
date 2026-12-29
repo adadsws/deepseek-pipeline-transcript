@@ -95,14 +95,23 @@ def ensure_json_instruction(prompt: str) -> str:
 
 
 @contextmanager
-def capture_llm_usage(callback: Callable[[object], None]):
+def capture_llm_usage(callback: Callable[[object], None], on_status: Callable[[str], None] | None = None):
     """把一次同步翻译调用的真实响应 usage 交还给当前批处理视频。"""
     previous = getattr(_usage_context, "callback", None)
+    previous_status = getattr(_usage_context, "on_status", None)
     _usage_context.callback = callback
+    _usage_context.on_status = on_status
     try:
         yield
     finally:
         _usage_context.callback = previous
+        _usage_context.on_status = previous_status
+
+
+def _notify_translation_status(message: str) -> None:
+    callback = getattr(_usage_context, "on_status", None)
+    if callback is not None:
+        callback(message)
 
 
 def _notify_usage(response: object) -> None:
@@ -210,6 +219,7 @@ def request_complete_video_translation(
         "key must appear exactly once, with no missing, extra, renamed, merged, or "
         "empty entries. Output ONLY the repaired valid JSON object."
     )
+    _notify_translation_status("重新翻译中：译文不完整，完整上下文修复")
     repaired_response = call(
         messages=initial_messages
         + [
@@ -244,6 +254,7 @@ def request_complete_video_translation(
                 if key not in combined or not str(combined[key]).strip()
             ]
             if unresolved:
+                _notify_translation_status("重新翻译中：部分译文仍为空")
                 targeted_response = call(
                     messages=initial_messages + [{
                         "role": "user",

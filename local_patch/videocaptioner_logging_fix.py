@@ -109,12 +109,21 @@ def _configured_loggers() -> list[logging.Logger]:
     return rows
 
 
-def install() -> None:
+def install(instance_id: str | None = None) -> None:
     """复用上游配置逻辑，只替换其每 logger 独占文件句柄的行为。"""
     global _installed, _original_setup_logger
     with _install_lock:
         if _installed:
             return
+
+        if instance_id is not None:
+            # 批处理每个进程独立日志，避免不同窗口轮转或拼接同一文件。
+            from videocaptioner import config as upstream_config
+
+            instance_path = upstream_config.LOG_PATH / "instances" / instance_id
+            instance_path.mkdir(parents=True, exist_ok=True)
+            upstream_config.LOG_PATH = instance_path
+            upstream_config.LLM_LOG_FILE = instance_path / "llm_requests.jsonl"
 
         from videocaptioner.core.utils import logger as upstream_logger
 

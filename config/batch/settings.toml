@@ -111,16 +111,20 @@ skip_existing_srt = false
 confirm_after_scan = true
 pause_after_one_shot = true
 
-# 较少修改：逐视频 GPU 启动门禁。
-[gpu_gate]
+# 多 BAT 共享准入：仅检查 CPU、物理内存和显存总占用。
+[resource_gate]
 enabled = true
-index = 0
-busy_threshold_percent = 60
-poll_interval_seconds = 10.0
+cpu_max_percent = 60.0
+memory_max_percent = 60.0
+vram_max_percent = 60.0
+gpu_index = 0
+poll_interval_seconds = 2.0
+sample_interval_seconds = 0.25
 query_timeout_seconds = 5.0
-required_low_readings_after_busy = 2
+admission_settle_seconds = 3.0
 
-# 较少修改：只保留确实参与运行或校验的项目功能开关。
+# 批处理实际启用的项目功能。
+
 [project_features]
 request_level_auto_retry = false
 video_level_translation = true

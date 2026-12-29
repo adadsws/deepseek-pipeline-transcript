@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import tomllib
@@ -136,6 +137,9 @@ def load_mode_settings(
     """返回 shared + mode + 可选本地覆盖的有效配置。"""
     if mode not in MODE_CONFIG_PATHS:
         raise ProjectConfigError(f"不支持的配置模式: {mode}")
+    # 显式选择完整 batch 配置时不混入本机覆盖，供独立实例及隔离验收使用。
+    if mode == "batch" and mode_path is None and os.environ.get("VIDEOCAPTIONER_BATCH_CONFIG"):
+        mode_path = Path(os.environ["VIDEOCAPTIONER_BATCH_CONFIG"])
     shared = _read_toml(shared_path or SHARED_CONFIG_PATH)
     selected = _read_toml(mode_path or MODE_CONFIG_PATHS[mode])
     if shared_path is None and mode_path is None:
@@ -144,7 +148,11 @@ def load_mode_settings(
     if shared_path is None and mode_path is None:
         local_path = LOCAL_MODE_CONFIG_PATHS[mode]
         if local_path.is_file():
-            result = _merge_local_override(result, _read_toml(local_path))
+            local = _read_toml(local_path)
+            # 旧 GPU 核心占用门槛已被三项资源门槛替代，不改写本机覆盖文件。
+            if "resource_gate" in result:
+                local.pop("gpu_gate", None)
+            result = _merge_local_override(result, local)
     _validate_effective_settings(result, mode)
     return result
 
@@ -211,6 +219,19 @@ def _validate_effective_settings(settings: dict[str, Any], mode: str) -> None:
         settings, "project_features.request_level_auto_retry"
     ):
         raise ProjectConfigError("DeepSeek 请求级自动重试在本项目中固定关闭")
+    for name in ("cpu_max_percent", "memory_max_percent", "vram_max_percent"):
+        value = get_value(settings, "resource_gate." + name)
+        if not isinstance(value, (int, float)) or isinstance(value, bool) or not 0 < value <= 100:
+            raise ProjectConfigError("资源门槛必须在 (0, 100] 内: resource_gate." + name)
+    for name in ("poll_interval_seconds", "sample_interval_seconds", "query_timeout_seconds", "admission_settle_seconds"):
+        value = get_value(settings, "resource_gate." + name)
+        if not isinstance(value, (int, float)) or isinstance(value, bool) or not math.isfinite(value) or value <= 0:
+            raise ProjectConfigError("资源采样间隔必须为正数: resource_gate." + name)
+    gpu_index = get_value(settings, "resource_gate.gpu_index")
+    if not isinstance(gpu_index, int) or isinstance(gpu_index, bool) or gpu_index < 0:
+        raise ProjectConfigError("显卡索引必须为非负整数: resource_gate.gpu_index")
+    if not isinstance(get_value(settings, "resource_gate.enabled"), bool):
+        raise ProjectConfigError("资源门槛开关必须为布尔值: resource_gate.enabled")
     if mode == "batch" and get_value(
         settings, "project_features.video_level_translation"
     ):
@@ -250,6 +271,8 @@ def _validate_effective_settings(settings: dict[str, Any], mode: str) -> None:
         "temp",
         "gui_runtime_settings",
         "batch_journal",
+        "coordination",
+        "subtitle_backups",
         "reports",
         "deepseek_secret",
     )

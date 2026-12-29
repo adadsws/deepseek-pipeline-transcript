@@ -115,6 +115,8 @@ work = "~temp/VideoCaptioner/work"
 temp = "~temp/VideoCaptioner/tasks"
 gui_runtime_settings = "~temp/VideoCaptioner/gui/settings.json"
 batch_journal = "~outputs-intermediate/VideoCaptioner/logs/batch-runs"
+coordination = "~temp/VideoCaptioner/coordination"
+subtitle_backups = "~outputs-intermediate/VideoCaptioner/subtitle-backups"
 reports = "~outputs-final/batch-reports"
 deepseek_secret = "secrets/deepseek-api-key.txt"
 

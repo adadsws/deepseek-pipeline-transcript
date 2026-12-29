@@ -51,6 +51,11 @@ def _ensure_directory_link(path: Path, target: Path) -> None:
     relative_target = os.path.relpath(target, path.parent)
     try:
         path.symlink_to(relative_target, target_is_directory=True)
+    except FileExistsError:
+        # 多个 BAT 首次启动可能同时创建同一相对链接；只接受完全相同的结果。
+        if path.is_symlink() and not Path(os.readlink(path)).is_absolute() and path.resolve() == target.resolve():
+            return
+        raise ProjectConfigError(f"兼容路径在创建期间发生冲突: {path}")
     except OSError as exc:
         raise ProjectConfigError(
             f"无法创建相对目录符号链接 {path} -> {relative_target}: {exc}；"
@@ -88,7 +93,7 @@ def ensure_runtime_layout(mode: str = "batch", *, require_resources: bool = True
     elif app_data.exists() or app_data_is_link:
         raise ProjectConfigError(f"AppData 必须是普通目录: {app_data}")
     else:
-        app_data.mkdir(parents=True)
+        app_data.mkdir(parents=True, exist_ok=True)
 
     _ensure_directory_link(app_data / "models", paths["models"])
     _ensure_directory_link(app_data / "cache", paths["cache"])

@@ -58,6 +58,20 @@ class PrepareRuntimeTests(unittest.TestCase):
             with self.assertRaisesRegex(runtime.ProjectConfigError, "开发者模式或以管理员权限"):
                 runtime._ensure_directory_link(root / "link", root / "target")
 
+    def test_two_starters_creating_same_link_accept_identical_result(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_name:
+            root = Path(temp_name)
+            target, link = root / "target", root / "link"
+            real_symlink = Path.symlink_to
+
+            def another_starter(path, destination, **kwargs):
+                real_symlink(path, destination, **kwargs)
+                raise FileExistsError("other starter won the race")
+
+            with mock.patch.object(Path, "symlink_to", autospec=True, side_effect=another_starter):
+                runtime._ensure_directory_link(link, target)
+            self.assertEqual(link.resolve(), target.resolve())
+
 
 if __name__ == "__main__":
     unittest.main()
